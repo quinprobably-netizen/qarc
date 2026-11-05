@@ -31,6 +31,9 @@ set, curve, auto, daemon and check need root. Settings last until reboot or
 suspend; use the daemon (arc-fan.service) to keep them.";
 
 const STATE_FILE: &str = "/run/arc-fan/applied";
+/// omarchy-fand (github.com/quinprobably-netizen/omarchy-fans) drives the
+/// same fan table when it runs.
+const OMARCHY_FAND_SOCKET: &str = "/run/omarchy-fans/control.sock";
 const REFRESH: Duration = Duration::from_secs(30);
 
 static STOP: AtomicBool = AtomicBool::new(false);
@@ -65,6 +68,20 @@ fn apply(card: &Card, mmio: &Mmio, table: &[(u8, u8)]) -> Result<(), String> {
     let _ = std::fs::create_dir_all(Path::new(STATE_FILE).parent().unwrap());
     let _ = std::fs::write(STATE_FILE, format!("{} {}\n", unix_time(), describe(table)));
     Ok(())
+}
+
+/// omarchy-fand is listening (a leftover socket file alone does not count).
+fn omarchy_fand_running() -> bool {
+    std::os::unix::net::UnixStream::connect(OMARCHY_FAND_SOCKET).is_ok()
+}
+
+fn warn_if_omarchy_fand() {
+    if omarchy_fand_running() {
+        eprintln!(
+            "arc-fan: warning: omarchy-fand is running and drives this fan too; it will overwrite \
+             this within 30 s. Use `omarchy-fans` instead, or stop omarchy-fand."
+        );
+    }
 }
 
 fn unix_time() -> u64 {
@@ -112,6 +129,7 @@ fn main() {
                 .unwrap_or_else(|| die("usage: arc-fan set PCT (0..100)"));
             let table = if allow_unsafe { curve::fixed_unsafe(pct) } else { curve::fixed(pct) };
             let c = card();
+            warn_if_omarchy_fand();
             apply(&c, &map(&c), &table).unwrap_or_else(|e| die(e));
             println!("fan set to {pct}%: {}", describe(&table));
         }
@@ -119,11 +137,13 @@ fn main() {
             let spec = args.first().unwrap_or_else(|| die("usage: arc-fan curve T:P,T:P,..."));
             let table = curve::parse(spec).and_then(|p| curve::table(&p, allow_unsafe)).unwrap_or_else(|e| die(e));
             let c = card();
+            warn_if_omarchy_fand();
             apply(&c, &map(&c), &table).unwrap_or_else(|e| die(e));
             println!("fan curve: {}", describe(&table));
         }
         "auto" => {
             let c = card();
+            warn_if_omarchy_fand();
             apply(&c, &map(&c), &[]).unwrap_or_else(|e| die(e));
             println!("stock firmware curve restored");
         }
@@ -179,6 +199,9 @@ fn daemon(device: Option<&str>, path: &Path) {
     unsafe {
         libc::signal(libc::SIGTERM, on_signal as *const () as libc::sighandler_t);
         libc::signal(libc::SIGINT, on_signal as *const () as libc::sighandler_t);
+    }
+    if omarchy_fand_running() {
+        die("omarchy-fand is running and drives this fan; stop it first (systemctl stop omarchy-fand)");
     }
     let mut cfg = load(path).unwrap_or_else(|e| die(e));
     let card = card::select(device.or(cfg.device.as_deref())).unwrap_or_else(|e| die(e));

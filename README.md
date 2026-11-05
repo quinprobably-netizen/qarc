@@ -73,6 +73,7 @@ curve = 50:30, 60:40, 70:55, 80:75, 88:100
 - **Low speeds hunt.** Below roughly 35–40 % the fans cycle between stopped and ~1400 rpm, as the stock curve does at idle.
 - **Busy mailbox:** the mailbox is shared with the kernel driver. arc-fan checks the READY bit before every transaction and retries while it is busy. A collision then fails cleanly instead of interleaving, but the race cannot be ruled out entirely.
 - **Runtime power management:** the card is held awake (`power/control = on`) only while a command is sent.
+- **One controller at a time:** [omarchy-fans](https://github.com/quinprobably-netizen/omarchy-fans) drives the same table. `arc-fan.service` conflicts with its daemon, `arc-fan daemon` refuses to start while that daemon runs, and `set`/`curve`/`auto` warn that it will overwrite them.
 - **Nothing reads back:** the firmware returns 0 for every fan-table read. `status` shows what arc-fan last sent, not what the card holds.
 
 ## How it works

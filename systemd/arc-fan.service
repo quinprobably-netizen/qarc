@@ -2,6 +2,8 @@
 Description=Intel Arc A-series fan curve (arc-fan)
 Documentation=https://github.com/quinprobably-netizen/arc-fan
 After=systemd-modules-load.service
+# omarchy-fand drives the same fan table; only one of them may run.
+Conflicts=omarchy-fand.service
 
 [Service]
 Type=simple
