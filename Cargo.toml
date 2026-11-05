@@ -1,0 +1,18 @@
+[package]
+name = "arc-fan"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT"
+description = "Fan control for Intel Arc A-series (DG2) graphics cards on Linux"
+repository = "https://github.com/quinprobably-netizen/arc-fan"
+keywords = ["intel", "arc", "gpu", "fan", "linux"]
+categories = ["command-line-utilities", "hardware-support"]
+
+[dependencies]
+libc = "0.2"
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true

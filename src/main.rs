@@ -1,0 +1,214 @@
+//! arc-fan command line.
+
+use arc_fan::card::{self, Card};
+use arc_fan::config::{self, Config};
+use arc_fan::curve;
+use arc_fan::pcode::{Mmio, FAN_TACH, PCODE_STATUS};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+const HELP: &str = "arc-fan: fan control for Intel Arc A-series (DG2) cards
+
+usage: arc-fan [--device ADDR] [--unsafe] <command>
+
+  status               card, temperatures, fan speed, last applied setting
+  list                 Arc A-series cards found
+  set PCT              fixed fan speed, 0..100 (ramps to 100% at 85-95 °C)
+  curve T:P,...        fan curve on GPU temperature, e.g. 50:30,70:55,88:100
+                       (up to 9 points; must reach 100% by 95 °C)
+  auto                 hand the fan back to the card's stock curve
+  daemon [--config F]  apply /etc/arc-fan.conf now and every 30 s (the
+                       setting is lost on suspend); stock curve on exit
+  check                read-only diagnostics
+
+options:
+  --device ADDR        PCI address (0000:03:00.0) when there are several cards
+  --unsafe             allow curves that never reach 100% by 95 °C, and a
+                       fixed speed without the hot ramp
+
+set, curve, auto, daemon and check need root. Settings last until reboot or
+suspend; use the daemon (arc-fan.service) to keep them.";
+
+const STATE_FILE: &str = "/run/arc-fan/applied";
+const REFRESH: Duration = Duration::from_secs(30);
+
+static STOP: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn on_signal(_: libc::c_int) {
+    STOP.store(true, Ordering::Relaxed);
+}
+
+fn die(msg: impl std::fmt::Display) -> ! {
+    eprintln!("arc-fan: {msg}");
+    std::process::exit(1)
+}
+
+fn map(card: &Card) -> Mmio {
+    card.map().unwrap_or_else(|e| {
+        if e.kind() == std::io::ErrorKind::PermissionDenied {
+            die("permission denied: run as root")
+        }
+        die(format!("cannot map {}/resource0: {e}", card.dir.display()))
+    })
+}
+
+fn describe(table: &[(u8, u8)]) -> String {
+    if table.is_empty() {
+        return "stock firmware curve".into();
+    }
+    table.iter().map(|(t, s)| format!("{t}°:{s}%")).collect::<Vec<_>>().join(" ")
+}
+
+fn apply(card: &Card, mmio: &Mmio, table: &[(u8, u8)]) -> Result<(), String> {
+    card.awake(|| mmio.commit(table)).map_err(|e| format!("runtime PM: {e}"))??;
+    let _ = std::fs::create_dir_all(Path::new(STATE_FILE).parent().unwrap());
+    let _ = std::fs::write(STATE_FILE, format!("{} {}\n", unix_time(), describe(table)));
+    Ok(())
+}
+
+fn unix_time() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+fn main() {
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let mut take = |flag: &str, value: bool| -> Option<String> {
+        let i = args.iter().position(|a| a == flag)?;
+        args.remove(i);
+        if value {
+            (i < args.len()).then(|| args.remove(i)).or_else(|| die(format!("{flag} needs a value")))
+        } else {
+            Some(String::new())
+        }
+    };
+    let device = take("--device", true);
+    let allow_unsafe = take("--unsafe", false).is_some();
+    let config_path = take("--config", true).map(PathBuf::from);
+    if take("--help", false).is_some() || take("-h", false).is_some() {
+        println!("{HELP}");
+        return;
+    }
+    if take("--version", false).is_some() {
+        println!("arc-fan {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
+    let cmd = if args.is_empty() { "status".to_string() } else { args.remove(0) };
+    let card = || card::select(device.as_deref()).unwrap_or_else(|e| die(e));
+
+    match cmd.as_str() {
+        "list" => {
+            let cards = card::find();
+            if cards.is_empty() {
+                println!("no Arc A-series (DG2) card found");
+            }
+            for c in cards {
+                println!("{}  {}  driver {}", c.address(), c.ids(), c.driver());
+            }
+        }
+        "status" => status(&card()),
+        "set" => {
+            let pct: u8 = args.first().and_then(|a| a.trim_end_matches('%').parse().ok()).filter(|p| *p <= 100)
+                .unwrap_or_else(|| die("usage: arc-fan set PCT (0..100)"));
+            let table = if allow_unsafe { curve::fixed_unsafe(pct) } else { curve::fixed(pct) };
+            let c = card();
+            apply(&c, &map(&c), &table).unwrap_or_else(|e| die(e));
+            println!("fan set to {pct}%: {}", describe(&table));
+        }
+        "curve" => {
+            let spec = args.first().unwrap_or_else(|| die("usage: arc-fan curve T:P,T:P,..."));
+            let table = curve::parse(spec).and_then(|p| curve::table(&p, allow_unsafe)).unwrap_or_else(|e| die(e));
+            let c = card();
+            apply(&c, &map(&c), &table).unwrap_or_else(|e| die(e));
+            println!("fan curve: {}", describe(&table));
+        }
+        "auto" => {
+            let c = card();
+            apply(&c, &map(&c), &[]).unwrap_or_else(|e| die(e));
+            println!("stock firmware curve restored");
+        }
+        "daemon" => daemon(device.as_deref(), &config_path.unwrap_or_else(|| config::DEFAULT_PATH.into())),
+        "check" => check(&card()),
+        other => die(format!("unknown command {other:?} (see --help)")),
+    }
+}
+
+fn status(c: &Card) {
+    println!("{}  {}  driver {}", c.address(), c.ids(), c.driver());
+    let temps = c.temps();
+    if !temps.is_empty() {
+        println!("  {}", temps.iter().map(|(l, v)| format!("{l} {v:.0}°C")).collect::<Vec<_>>().join("  "));
+    }
+    println!("  fan {}", c.rpm().map_or("— (no hwmon fan1_input)".into(), |r| format!("{r} rpm")));
+    match std::fs::read_to_string(STATE_FILE) {
+        Ok(s) => {
+            let (at, what) = s.trim().split_once(' ').unwrap_or(("0", s.trim()));
+            let age = unix_time().saturating_sub(at.parse().unwrap_or(0));
+            println!("  applied {what} ({age} s ago)");
+        }
+        Err(_) => println!("  applied: nothing this boot (stock firmware curve)"),
+    }
+}
+
+/// Read-only: registers the kernel reads anyway, plus PCODE's init status.
+fn check(c: &Card) {
+    let m = map(c);
+    let (init, temp) = c.awake(|| (m.request(PCODE_STATUS, 0, 0, 0), m.package_temp())).unwrap_or_else(|e| die(e));
+    println!("{}  {}  driver {}", c.address(), c.ids(), c.driver());
+    println!("  package temperature (MMIO)  {temp}°C");
+    match init {
+        Ok((d0, _)) if d0 & 1 == 1 => println!("  PCODE mailbox               ok (init complete)"),
+        Ok((d0, _)) => println!("  PCODE mailbox               answered, init status {d0:#x}"),
+        Err(e) => println!("  PCODE mailbox               {e}"),
+    }
+    let a = m.read32(FAN_TACH);
+    let t = Instant::now();
+    std::thread::sleep(Duration::from_secs(2));
+    let b = m.read32(FAN_TACH);
+    let rpm = (b.wrapping_sub(a) as f64 / 2.0) * 60.0 / t.elapsed().as_secs_f64();
+    println!("  fan (tach counter)          {rpm:.0} rpm");
+}
+
+fn load(path: &Path) -> Result<Config, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    Config::parse(&text).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+fn daemon(device: Option<&str>, path: &Path) {
+    // SAFETY: async-signal-safe handler that only sets an atomic.
+    unsafe {
+        libc::signal(libc::SIGTERM, on_signal as *const () as libc::sighandler_t);
+        libc::signal(libc::SIGINT, on_signal as *const () as libc::sighandler_t);
+    }
+    let mut cfg = load(path).unwrap_or_else(|e| die(e));
+    let card = card::select(device.or(cfg.device.as_deref())).unwrap_or_else(|e| die(e));
+    let mmio = map(&card);
+    let _ = std::fs::create_dir_all(Path::new(STATE_FILE).parent().unwrap());
+    eprintln!("arc-fan {}: {} {}", env!("CARGO_PKG_VERSION"), card.address(), card.ids());
+    let mut last = String::new();
+    while !STOP.load(Ordering::Relaxed) {
+        match load(path) {
+            Ok(c) => cfg = c,
+            Err(e) => eprintln!("warning: keeping the previous setting: {e}"),
+        }
+        let table = cfg.table().expect("validated when parsed");
+        match apply(&card, &mmio, &table) {
+            Ok(()) => {
+                let now = describe(&table);
+                if now != last {
+                    eprintln!("applied {now}");
+                    last = now;
+                }
+            }
+            Err(e) => eprintln!("warning: {e}"),
+        }
+        let start = Instant::now();
+        while !STOP.load(Ordering::Relaxed) && start.elapsed() < REFRESH {
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+    match apply(&card, &mmio, &[]) {
+        Ok(()) => eprintln!("stock firmware curve restored"),
+        Err(e) => eprintln!("error: could not restore the stock curve: {e}"),
+    }
+}
