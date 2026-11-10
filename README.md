@@ -2,7 +2,7 @@
 
 The parts of an **Intel Arc A-series (DG2 / Alchemist)** card that Linux's `xe` driver keeps out of reach.
 
-- `qarc`, a small root-only tool for the card's **PL2 power limit**, which `xe` neither shows nor sets on DG2.
+- `qarc`, a small root-only tool that shows and writes the card's **PL2 power limit**, which `xe` neither shows nor sets on DG2, and logs what is limiting the clock.
 - `xe/`, a driver patch that lets `max_freq` go above RP0.
 
 > [!WARNING]
@@ -10,16 +10,21 @@ The parts of an **Intel Arc A-series (DG2 / Alchemist)** card that Linux's `xe` 
 
 ## Why
 
-On DG2, `xe` exposes one power limit: hwmon `power2_max`, which is PL1. Raising it does nothing, because a second limit, PL2, sits at the same stock value and is the one the card actually enforces. `xe` hides PL2 on purpose for cards without mailbox power limits (`xe_hwmon_power_is_visible`).
+On DG2, `xe` exposes one power limit: hwmon `power2_max`, which is PL1. A second limit, PL2, sits in the same register and `xe` hides it on purpose for cards without mailbox power limits (`xe_hwmon_power_is_visible`).
 
-Measured on an ASRock Arc A580 Challenger (`8086:56a2`, kernel 7.4-rc1, `xe`), 30 s of compute load:
+Both limits live in the 64-bit `PACKAGE_RAPL_LIMIT` register at BAR0 `0x1459a0`: PL1 in the low dword, PL2 in the high dword at `0x1459a4`, each laid out like the CPU's `MSR_PKG_POWER_LIMIT`. `xe` reads and writes only the low dword. Writing PL1 from 140 W to 190 W left the high dword unchanged, so PL2 is a separate field. The lock bit (bit 31 of the high dword) is clear.
 
-| PL1 | PL2 | Power | Clock (RP0 2400 MHz) | Throttle reason |
+Measured on an ASRock Arc A580 Challenger (`8086:56a2`, kernel 7.4-rc1, `xe`), 30 s of compute load per row:
+
+| PL1 | PL2 | Average power | Average clock (RP0 2400 MHz) | Throttle reason |
 |---|---|---|---|---|
-| 150 W (stock) | 150 W (stock) | 149.7–150.2 W | 2100–2150 MHz | `pl2` |
-| 190 W | 150 W | 149.7–150.2 W | 2100–2150 MHz | `pl2` |
+| 150 W (stock) | 150 W (stock) | 149.9 W | 2112 MHz | `pl2` |
+| 190 W | 150 W | 149.9 W | 2100–2150 MHz | `pl2` |
+| 165 W | 165 W | 149.9 W | 2111 MHz | `pl2` |
+| 175 W | 175 W | 149.9 W | 2104 MHz | `pl2` |
+| 190 W | 190 W | 149.9 W | 2123 MHz | `pl2` |
 
-Both limits live in the 64-bit `PACKAGE_RAPL_LIMIT` register at BAR0 `0x1459a0`: PL1 in the low dword, PL2 in the high dword at `0x1459a4`, each laid out like the CPU's `MSR_PKG_POWER_LIMIT`. `xe` reads and writes only the low dword. Writing PL1 from 140 W to 190 W left the high dword unchanged, so PL2 is a separate field. The lock bit (bit 31 of the high dword) is clear on this card.
+**Raising the limits does not raise the cap.** The register keeps whatever is written (it read back 165, 175 and 190 W), but the card stays at 150 W and keeps reporting `pl2` as the reason. So the value the firmware enforces is not simply this register's contents: either the firmware clamps both limits to a built-in maximum equal to stock, or it does not consume the PL2 dword at all. Lowering PL2 under load tells these apart and has not been done yet.
 
 ## Use
 
@@ -40,7 +45,7 @@ $ sudo target/release/qarc pl2 150        # back to stock; a reboot does the sam
 PL1 still applies as the sustained limit, so raise it too:
 `echo 175000000 | sudo tee /sys/bus/pci/drivers/xe/*/hwmon/hwmon*/power2_max`.
 
-`scripts/pl2-ladder.sh` does both in steps (165, 175, 190 W) with 30 s of load at each, prints average watts and clock, stops at 85 °C GPU / 90 °C VRAM, and restores the starting limits on exit.
+`scripts/pl2-ladder.sh` does both in steps (165, 175, 190 W) with 30 s of load at each, prints average watts and clock, stops at 85 °C GPU / 90 °C VRAM, and restores the starting limits on exit. With `KEEP_PL1=1` it moves only PL2.
 
 `QARC_PCI=/sys/bus/pci/devices/<addr>` picks a card when there is more than one.
 
@@ -64,7 +69,7 @@ Build for the running kernel: copy `drivers/gpu/drm/xe` from the matching kernel
 
 ## Status
 
-The readings above come from the real card. `qarc pl2` is covered by tests against a file-backed register map; it has not yet been run against the card, so its effect under load is not recorded here.
+The readings above come from the real card. The PL2 writes in the table were made with an earlier build of this code (same register write); the `qarc` binary itself is covered by tests against a file-backed register map. On the A580 tested, `qarc pl2` above stock gains nothing, so today this is a diagnostic tool, not an overclock.
 
 ## License
 

@@ -6,6 +6,7 @@
 #
 #   sudo scripts/pl2-ladder.sh            steps 165 175 190
 #   sudo scripts/pl2-ladder.sh 165        only the steps you name
+#   sudo KEEP_PL1=1 scripts/pl2-ladder.sh 120     move PL2 only, leave PL1 alone
 #
 # LOAD is the command that loads the GPU for about 34 s; it runs as the user
 # who called sudo. The default needs omarchy-oc.
@@ -40,9 +41,9 @@ load() {
 
 echo "== baseline: PL2 $PL2_START W, PL1 $((PL1_START / 1000000)) W"; load
 for W in ${@:-165 175 190}; do
-  sleep 5; echo; echo "== step: PL2 = PL1 = $W W"
+  sleep 5; echo; echo "== step: PL2 = $W W${KEEP_PL1:+ (PL1 left alone)}"
   "$Q" pl2 "$W" || { echo "PL2 write failed; stopping"; exit 1; }
-  echo $(( W * 1000000 )) > "$HW/power2_max"
+  [ -n "${KEEP_PL1:-}" ] || echo $(( W * 1000000 )) > "$HW/power2_max"
   "$Q" power | grep -E '^PL[12]'
   load
   if [ "$(cat "$HW/temp2_input")" -ge 85000 ] || [ "$(cat "$HW/temp3_input")" -ge 90000 ]; then
