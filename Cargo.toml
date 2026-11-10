@@ -1,0 +1,17 @@
+[package]
+name = "qarc"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT"
+description = "What Linux's xe driver won't let you do with an Intel Arc A-series (DG2) card: the hidden PL2 power limit, and a patch for the max-clock cap"
+keywords = ["intel", "arc", "gpu", "power", "linux"]
+categories = ["command-line-utilities", "hardware-support"]
+
+[dependencies]
+libc = "0.2"
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true

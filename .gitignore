@@ -1,0 +1,3 @@
+/target
+# Built, signed kernel module: specific to one kernel build, rebuilt from the patch.
+/xe/xe.ko.zst
