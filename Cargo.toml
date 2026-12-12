@@ -1,11 +1,12 @@
 [package]
 name = "qarc"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT"
-description = "What Linux's xe driver won't let you do with an Intel Arc A-series (DG2) card: the hidden PL2 power limit, and a patch for the max-clock cap"
-keywords = ["intel", "arc", "gpu", "power", "linux"]
+description = "Intel Arc A-series (DG2) on Linux: the PL2 power limit xe hides, and a fan curve through the PCODE mailbox"
+repository = "https://github.com/quinprobably-netizen/qarc"
+keywords = ["intel", "arc", "gpu", "power", "fan"]
 categories = ["command-line-utilities", "hardware-support"]
 
 [dependencies]

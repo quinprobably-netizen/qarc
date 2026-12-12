@@ -5,23 +5,41 @@ use std::io;
 use std::os::fd::AsRawFd;
 use std::path::Path;
 
+/// Package-temperature register, the highest offset the fan path touches.
+const FAN_BAR_END: usize = 0x145978 + 4;
+
 pub struct Mmio {
     ptr: *mut u8,
     len: usize,
     writable: bool,
 }
 
+// SAFETY: the mapping is owned exclusively by this value. Send moves that
+// ownership to another thread; Mmio is not Sync, so two threads cannot use
+// one mapping at once. Callers (the fan worker) keep it on a single thread.
+unsafe impl Send for Mmio {}
+
 impl Mmio {
     /// Map for reading only: the kernel refuses any write through it.
     pub fn open_read(resource: &Path) -> io::Result<Mmio> {
-        Mmio::open(resource, false)
+        Mmio::open_inner(resource, false)
     }
 
     pub fn open_write(resource: &Path) -> io::Result<Mmio> {
-        Mmio::open(resource, true)
+        Mmio::open_inner(resource, true)
     }
 
-    fn open(resource: &Path, writable: bool) -> io::Result<Mmio> {
+    /// Map read-write, and require the BAR to cover the PCODE fan registers.
+    /// This is the mapping `qarc fan` and the mailbox use.
+    pub fn open(resource: &Path) -> io::Result<Mmio> {
+        let mmio = Mmio::open_write(resource)?;
+        if mmio.len < FAN_BAR_END {
+            return Err(io::Error::other("BAR too small for the PCODE registers"));
+        }
+        Ok(mmio)
+    }
+
+    fn open_inner(resource: &Path, writable: bool) -> io::Result<Mmio> {
         let file = OpenOptions::new().read(true).write(writable).open(resource)?;
         let len = file.metadata()?.len() as usize;
         if len == 0 {
@@ -56,7 +74,7 @@ impl Mmio {
 
 impl Drop for Mmio {
     fn drop(&mut self) {
-        // SAFETY: the mapping made in `open`, unmapped once.
+        // SAFETY: the mapping made in `open_inner`, unmapped once.
         unsafe { libc::munmap(self.ptr.cast(), self.len) };
     }
 }
@@ -105,6 +123,7 @@ pub mod fake {
 #[cfg(test)]
 mod tests {
     use super::fake::FakeBar;
+    use super::Mmio;
 
     #[test]
     fn a_write_is_seen_by_a_separate_read_mapping() {
@@ -123,5 +142,14 @@ mod tests {
     #[should_panic(expected = "read-only")]
     fn a_read_mapping_refuses_writes() {
         FakeBar::new(0x1000, &[]).read().write32(0, 1);
+    }
+
+    #[test]
+    fn open_refuses_a_bar_that_cannot_hold_the_fan_registers() {
+        let bar = FakeBar::new(0x1000, &[]);
+        match Mmio::open(&bar.path) {
+            Err(err) => assert!(err.to_string().contains("too small"), "{err}"),
+            Ok(_) => panic!("a BAR smaller than the fan registers was accepted"),
+        }
     }
 }

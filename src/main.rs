@@ -1,26 +1,78 @@
 //! qarc: the parts of an Intel Arc A-series (DG2) card that Linux's xe driver
-//! keeps out of reach. Root only.
+//! keeps out of reach. Root only for writes.
 //!
 //!   qarc power [SECS]   read-only: decode PL1, PL2, the lock bit and the
 //!                       throttle reasons, then log watts / clock / reason
 //!                       twice a second for SECS
 //!   qarc pl2 WATTS      WRITE the PL2 power limit (100..=190; stock 150).
 //!                       A reboot restores stock.
+//!   qarc fan ...        fan curve (see `qarc fan --help`)
 
-mod card;
-mod mmio;
-mod rapl;
-
-use card::Card;
-use mmio::Mmio;
-use rapl::{Limit, Units};
+use qarc::card::{self, Card};
+use qarc::config::{self, Config};
+use qarc::curve;
+use qarc::mmio::Mmio;
+use qarc::pcode::{FAN_TACH, PCODE_STATUS};
+use qarc::rapl::{self, Limit, Units};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-const USAGE: &str = "usage: qarc power [SECS] | qarc pl2 WATTS";
+const USAGE: &str = "usage: qarc power [SECS] | qarc pl2 WATTS | qarc fan <command>";
+
+const FAN_HELP: &str = "qarc fan: fan control for Intel Arc A-series (DG2) cards
+
+usage: qarc fan [--device ADDR] [--unsafe] <command>
+
+  status               card, temperatures, fan speed, last applied setting
+  list                 Arc A-series cards found
+  set PCT              fixed fan speed, 0..100 (ramps to 100% at 85-95 °C)
+  curve T:P,...        fan curve on GPU temperature, e.g. 50:30,70:55,88:100
+                       (up to 9 points; must reach 100% by 95 °C)
+  auto                 hand the fan back to the card's stock curve
+  daemon [--config F]  apply the fan config now and every 30 s (the setting
+                       is lost on suspend); stock curve on exit
+  check                read-only diagnostics
+
+options:
+  --device ADDR        PCI address (0000:03:00.0) when there are several cards
+  --unsafe             allow curves that never reach 100% by 95 °C, and a
+                       fixed speed without the hot ramp
+  --config FILE        daemon only. Default: /etc/qarc/fan.conf if it exists,
+                       otherwise /etc/arc-fan.conf if that exists
+
+set, curve, auto, daemon and check need root. Settings last until reboot or
+suspend; use the daemon (qarc-fan.service) to keep them.";
+
+const STATE_FILE: &str = "/run/qarc-fan/applied";
+const LEGACY_STATE_FILE: &str = "/run/arc-fan/applied";
+/// omarchy-fand (github.com/quinprobably-netizen/omarchy-fans) drives the
+/// same fan table when it runs.
+const OMARCHY_FAND_SOCKET: &str = "/run/omarchy-fans/control.sock";
+const REFRESH: Duration = Duration::from_secs(30);
+
+static STOP: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn on_signal(_: libc::c_int) {
+    STOP.store(true, Ordering::Relaxed);
+}
+
+fn die(msg: impl std::fmt::Display) -> ! {
+    eprintln!("qarc: {msg}");
+    std::process::exit(1)
+}
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|a| a == "--version") {
+        println!("qarc {}", env!("CARGO_PKG_VERSION"));
+        return ExitCode::SUCCESS;
+    }
+    if args.first().is_some_and(|a| a == "fan") {
+        fan(args.into_iter().skip(1).collect());
+        return ExitCode::SUCCESS;
+    }
     let run = match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         ["power"] => power(0),
         ["power", secs] => secs.parse().map_err(|_| format!("SECS must be a whole number, got {secs:?}")).and_then(power),
@@ -46,7 +98,7 @@ fn main() -> ExitCode {
 fn open(writable: bool) -> Result<(Card, Mmio), String> {
     let card = Card::find()?;
     if !card.is_awake() {
-        return Err(format!("{} is runtime-suspended; wake it first", card.path.display()));
+        return Err(format!("{} is runtime-suspended; wake it first", card.dir.display()));
     }
     let res = card.resource0();
     let mmio = if writable { Mmio::open_write(&res) } else { Mmio::open_read(&res) };
@@ -64,7 +116,7 @@ fn power(secs: u64) -> Result<(), String> {
     let u = Units::decode(m.read32(rapl::PACKAGE_POWER_SKU_UNIT));
     let (pl1, pl2) = (m.read32(rapl::PACKAGE_RAPL_LIMIT), m.read32(rapl::PL2_LIMIT));
     let (sku_lo, sku_hi) = (m.read32(rapl::PACKAGE_POWER_SKU), m.read32(rapl::PACKAGE_POWER_SKU + 4));
-    println!("card     {}  8086:{:04x}", card.path.display(), card.device);
+    println!("card     {}  8086:{:04x}", card.dir.display(), card.device());
     println!("units    power 1/{} W  energy 1/{} J  time 1/{} s", 1u64 << u.power, 1u64 << u.energy, 1u64 << u.time);
     println!("raw      pl1={pl1:#010x}  pl2={pl2:#010x}");
     println!("{}", limit_line("PL1    ", pl1, u));
@@ -101,4 +153,196 @@ fn pl2(watts: u32) -> Result<(), String> {
     let change = rapl::set_pl2(&m, watts)?;
     println!("PL2 {:.1} W -> {:.1} W  (raw {:#010x} -> {:#010x})", u.watts(change.before), u.watts(change.after), change.before, change.after);
     Ok(())
+}
+
+fn map(card: &Card) -> Mmio {
+    card.map().unwrap_or_else(|e| {
+        if e.kind() == std::io::ErrorKind::PermissionDenied {
+            die("permission denied: run as root")
+        }
+        die(format!("cannot map {}/resource0: {e}", card.dir.display()))
+    })
+}
+
+fn describe(table: &[(u8, u8)]) -> String {
+    if table.is_empty() {
+        return "stock firmware curve".into();
+    }
+    table.iter().map(|(t, s)| format!("{t}°:{s}%")).collect::<Vec<_>>().join(" ")
+}
+
+fn apply(card: &Card, mmio: &Mmio, table: &[(u8, u8)]) -> Result<(), String> {
+    card.awake(|| mmio.commit(table)).map_err(|e| format!("runtime PM: {e}"))??;
+    let _ = std::fs::create_dir_all(Path::new(STATE_FILE).parent().unwrap());
+    let _ = std::fs::write(STATE_FILE, format!("{} {}\n", unix_time(), describe(table)));
+    Ok(())
+}
+
+/// omarchy-fand is listening (a leftover socket file alone does not count).
+fn omarchy_fand_running() -> bool {
+    std::os::unix::net::UnixStream::connect(OMARCHY_FAND_SOCKET).is_ok()
+}
+
+fn warn_if_omarchy_fand() {
+    if omarchy_fand_running() {
+        eprintln!(
+            "qarc: warning: omarchy-fand is running and drives this fan too; it will overwrite \
+             this within 30 s. Use `omarchy-fans` instead, or stop omarchy-fand."
+        );
+    }
+}
+
+fn unix_time() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+fn read_state() -> Option<String> {
+    std::fs::read_to_string(STATE_FILE).ok().or_else(|| std::fs::read_to_string(LEGACY_STATE_FILE).ok())
+}
+
+fn fan(mut args: Vec<String>) {
+    let mut take = |flag: &str, value: bool| -> Option<String> {
+        let i = args.iter().position(|a| a == flag)?;
+        args.remove(i);
+        if value {
+            if i < args.len() { Some(args.remove(i)) } else { die(format!("{flag} needs a value")) }
+        } else {
+            Some(String::new())
+        }
+    };
+    let device = take("--device", true);
+    let allow_unsafe = take("--unsafe", false).is_some();
+    let config_path = take("--config", true).map(PathBuf::from);
+    if take("--help", false).is_some() || take("-h", false).is_some() {
+        println!("{FAN_HELP}");
+        return;
+    }
+    if take("--version", false).is_some() {
+        println!("qarc {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
+    let cmd = if args.is_empty() { "status".to_string() } else { args.remove(0) };
+    let card = || card::select(device.as_deref()).unwrap_or_else(|e| die(e));
+
+    match cmd.as_str() {
+        "list" => {
+            let cards = card::find();
+            if cards.is_empty() {
+                println!("no Arc A-series (DG2) card found");
+            }
+            for c in cards {
+                println!("{}  {}  driver {}", c.address(), c.ids(), c.driver());
+            }
+        }
+        "status" => status(&card()),
+        "set" => {
+            let pct: u8 = args.first().and_then(|a| a.trim_end_matches('%').parse().ok()).filter(|p| *p <= 100)
+                .unwrap_or_else(|| die("usage: qarc fan set PCT (0..100)"));
+            let table = if allow_unsafe { curve::fixed_unsafe(pct) } else { curve::fixed(pct) };
+            let c = card();
+            warn_if_omarchy_fand();
+            apply(&c, &map(&c), &table).unwrap_or_else(|e| die(e));
+            println!("fan set to {pct}%: {}", describe(&table));
+        }
+        "curve" => {
+            let spec = args.first().unwrap_or_else(|| die("usage: qarc fan curve T:P,T:P,..."));
+            let table = curve::parse(spec).and_then(|p| curve::table(&p, allow_unsafe)).unwrap_or_else(|e| die(e));
+            let c = card();
+            warn_if_omarchy_fand();
+            apply(&c, &map(&c), &table).unwrap_or_else(|e| die(e));
+            println!("fan curve: {}", describe(&table));
+        }
+        "auto" => {
+            let c = card();
+            warn_if_omarchy_fand();
+            apply(&c, &map(&c), &[]).unwrap_or_else(|e| die(e));
+            println!("stock firmware curve restored");
+        }
+        "daemon" => daemon(device.as_deref(), &config_path.unwrap_or_else(|| config::default_path().into())),
+        "check" => check(&card()),
+        other => die(format!("unknown command {other:?} (see qarc fan --help)")),
+    }
+}
+
+fn status(c: &Card) {
+    println!("{}  {}  driver {}", c.address(), c.ids(), c.driver());
+    let temps = c.temps();
+    if !temps.is_empty() {
+        println!("  {}", temps.iter().map(|(l, v)| format!("{l} {v:.0}°C")).collect::<Vec<_>>().join("  "));
+    }
+    println!("  fan {}", c.rpm().map_or("— (no hwmon fan1_input)".into(), |r| format!("{r} rpm")));
+    match read_state() {
+        Some(s) => {
+            let (at, what) = s.trim().split_once(' ').unwrap_or(("0", s.trim()));
+            let age = unix_time().saturating_sub(at.parse().unwrap_or(0));
+            println!("  applied {what} ({age} s ago)");
+        }
+        None => println!("  applied: nothing this boot (stock firmware curve)"),
+    }
+}
+
+/// Read-only: registers the kernel reads anyway, plus PCODE's init status.
+fn check(c: &Card) {
+    let m = map(c);
+    let (init, temp) = c.awake(|| (m.request(PCODE_STATUS, 0, 0, 0), m.package_temp())).unwrap_or_else(|e| die(e));
+    println!("{}  {}  driver {}", c.address(), c.ids(), c.driver());
+    println!("  package temperature (MMIO)  {temp}°C");
+    match init {
+        Ok((d0, _)) if d0 & 1 == 1 => println!("  PCODE mailbox               ok (init complete)"),
+        Ok((d0, _)) => println!("  PCODE mailbox               answered, init status {d0:#x}"),
+        Err(e) => println!("  PCODE mailbox               {e}"),
+    }
+    let a = m.read32(FAN_TACH);
+    let t = Instant::now();
+    std::thread::sleep(Duration::from_secs(2));
+    let b = m.read32(FAN_TACH);
+    let rpm = (b.wrapping_sub(a) as f64 / 2.0) * 60.0 / t.elapsed().as_secs_f64();
+    println!("  fan (tach counter)          {rpm:.0} rpm");
+}
+
+fn load(path: &Path) -> Result<Config, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    Config::parse(&text).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+fn daemon(device: Option<&str>, path: &Path) {
+    // SAFETY: async-signal-safe handler that only sets an atomic.
+    unsafe {
+        libc::signal(libc::SIGTERM, on_signal as *const () as libc::sighandler_t);
+        libc::signal(libc::SIGINT, on_signal as *const () as libc::sighandler_t);
+    }
+    if omarchy_fand_running() {
+        die("omarchy-fand is running and drives this fan; stop it first (systemctl stop omarchy-fand)");
+    }
+    let mut cfg = load(path).unwrap_or_else(|e| die(e));
+    let card = card::select(device.or(cfg.device.as_deref())).unwrap_or_else(|e| die(e));
+    let mmio = map(&card);
+    let _ = std::fs::create_dir_all(Path::new(STATE_FILE).parent().unwrap());
+    eprintln!("qarc fan {}: {} {} config {}", env!("CARGO_PKG_VERSION"), card.address(), card.ids(), path.display());
+    let mut last = String::new();
+    while !STOP.load(Ordering::Relaxed) {
+        match load(path) {
+            Ok(c) => cfg = c,
+            Err(e) => eprintln!("warning: keeping the previous setting: {e}"),
+        }
+        let table = cfg.table().expect("validated when parsed");
+        match apply(&card, &mmio, &table) {
+            Ok(()) => {
+                let now = describe(&table);
+                if now != last {
+                    eprintln!("applied {now}");
+                    last = now;
+                }
+            }
+            Err(e) => eprintln!("warning: {e}"),
+        }
+        let start = Instant::now();
+        while !STOP.load(Ordering::Relaxed) && start.elapsed() < REFRESH {
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+    match apply(&card, &mmio, &[]) {
+        Ok(()) => eprintln!("stock firmware curve restored"),
+        Err(e) => eprintln!("error: could not restore the stock curve: {e}"),
+    }
 }

@@ -1,0 +1,29 @@
+[Unit]
+Description=Intel Arc A-series fan curve (qarc fan)
+Documentation=https://github.com/quinprobably-netizen/qarc
+After=systemd-modules-load.service
+# omarchy-fand drives the same fan table; only one of them may run.
+Conflicts=omarchy-fand.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/qarc fan daemon
+# However the daemon exits, give the fan back to the card's stock curve.
+ExecStopPost=/usr/local/bin/qarc fan auto
+Restart=on-failure
+RestartSec=5
+RuntimeDirectory=qarc-fan
+RuntimeDirectoryMode=0755
+
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateNetwork=yes
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_UNIX
+LockPersonality=yes
+RestrictRealtime=yes
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target
