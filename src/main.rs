@@ -12,7 +12,7 @@ use qarc::card::{self, Card};
 use qarc::config::{self, Config};
 use qarc::curve;
 use qarc::mmio::Mmio;
-use qarc::pcode::{FAN_TACH, PCODE_STATUS};
+use qarc::pcode::{self, FAN_TACH, PCODE_STATUS};
 use qarc::rapl::{self, Limit, Units};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -283,8 +283,7 @@ fn status(c: &Card) {
 
 /// Read-only: registers the kernel reads anyway, plus PCODE's init status.
 fn check(c: &Card) {
-    let m = map(c);
-    let (init, temp) = c.awake(|| (m.request(PCODE_STATUS, 0, 0, 0), m.package_temp())).unwrap_or_else(|e| die(e));
+    let (init, temp, rpm) = measure(c, &map(c), Duration::from_secs(2)).unwrap_or_else(|e| die(e));
     println!("{}  {}  driver {}", c.address(), c.ids(), c.driver());
     println!("  package temperature (MMIO)  {temp}°C");
     match init {
@@ -292,12 +291,20 @@ fn check(c: &Card) {
         Ok((d0, _)) => println!("  PCODE mailbox               answered, init status {d0:#x}"),
         Err(e) => println!("  PCODE mailbox               {e}"),
     }
-    let a = m.read32(FAN_TACH);
-    let t = Instant::now();
-    std::thread::sleep(Duration::from_secs(2));
-    let b = m.read32(FAN_TACH);
-    let rpm = (b.wrapping_sub(a) as f64 / 2.0) * 60.0 / t.elapsed().as_secs_f64();
     println!("  fan (tach counter)          {rpm:.0} rpm");
+}
+
+type Transaction = Result<(u32, u32), pcode::Error>;
+
+/// PCODE's init status, the package temperature, and the fan speed over `window`.
+fn measure(c: &Card, m: &Mmio, window: Duration) -> std::io::Result<(Transaction, u32, f64)> {
+    c.awake(|| {
+        let (init, temp) = (m.request(PCODE_STATUS, 0, 0, 0), m.package_temp());
+        let (first, start) = (m.read32(FAN_TACH), Instant::now());
+        std::thread::sleep(window);
+        let pulses = m.read32(FAN_TACH).wrapping_sub(first);
+        (init, temp, f64::from(pulses) / 2.0 * 60.0 / start.elapsed().as_secs_f64())
+    })
 }
 
 fn load(path: &Path) -> Result<Config, String> {
@@ -344,5 +351,47 @@ fn daemon(device: Option<&str>, path: &Path) {
     match apply(&card, &mmio, &[]) {
         Ok(()) => eprintln!("stock firmware curve restored"),
         Err(e) => eprintln!("error: could not restore the stock curve: {e}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    /// A device directory in the temp dir, with a file as BAR0.
+    fn fake_card(name: &str) -> Card {
+        let dir = std::env::temp_dir().join(format!("qarc-main-{name}-{}", std::process::id()));
+        fs::create_dir_all(dir.join("power")).unwrap();
+        fs::write(dir.join("power/control"), "auto\n").unwrap();
+        fs::write(dir.join("power/runtime_status"), "active\n").unwrap();
+        fs::File::create(dir.join("resource0")).unwrap().set_len(0x146000).unwrap();
+        Card { dir }
+    }
+
+    #[test]
+    fn the_tach_is_read_while_the_card_is_held_awake() {
+        let c = fake_card("tach");
+        let m = c.map().unwrap();
+        // The card suspends (all ones) as soon as nothing holds it awake.
+        let done = AtomicBool::new(false);
+        let rpm = std::thread::scope(|s| {
+            s.spawn(|| {
+                let (bar, mut pulses) = (c.map().unwrap(), 0);
+                while !done.load(Ordering::Relaxed) {
+                    let held = fs::read_to_string(c.dir.join("power/control")).unwrap().trim() != "auto";
+                    pulses += 1;
+                    bar.write32(FAN_TACH, if held { pulses } else { u32::MAX });
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            });
+            std::thread::sleep(Duration::from_millis(20));
+            let r = measure(&c, &m, Duration::from_millis(100));
+            done.store(true, Ordering::Relaxed);
+            r.unwrap().2
+        });
+        fs::remove_dir_all(&c.dir).unwrap();
+        // At most one pulse per ms: 30000 rpm.
+        assert!(rpm > 0.0 && rpm <= 40_000.0, "{rpm} rpm");
     }
 }
