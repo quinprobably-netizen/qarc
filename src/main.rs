@@ -145,7 +145,7 @@ fn power(secs: u64) -> Result<(), String> {
 /// the card falls asleep: its registers then read all ones.
 fn log_row(m: &Mmio, u: Units, prev: &mut Option<(u32, Instant)>, mhz: u32) -> String {
     let (energy, now) = (m.read32(rapl::PACKAGE_ENERGY_STATUS), Instant::now());
-    let (reasons, temp) = (m.read32(rapl::GT0_PERF_LIMIT_REASONS), m.read32(rapl::PACKAGE_TEMPERATURE));
+    let (reasons, temp) = (m.read32(rapl::GT0_PERF_LIMIT_REASONS), m.read32(pcode::PACKAGE_TEMPERATURE));
     if energy == u32::MAX || temp == u32::MAX {
         *prev = None;
         return "asleep: the registers read all ones".into();
@@ -346,7 +346,6 @@ fn daemon(device: Option<&str>, path: &Path) {
     let mut cfg = load(path).unwrap_or_else(|e| die(e));
     let card = card::select(device.or(cfg.device.as_deref())).unwrap_or_else(|e| die(e));
     let mmio = map(&card).unwrap_or_else(|e| die(e));
-    let _ = std::fs::create_dir_all(Path::new(STATE_FILE).parent().unwrap());
     eprintln!("qarc fan {}: {} {} config {}", env!("CARGO_PKG_VERSION"), card.address(), card.ids(), path.display());
     let mut last = String::new();
     while !STOP.load(Ordering::Relaxed) {
@@ -396,7 +395,7 @@ mod tests {
         let c = fake_card("asleep");
         let bar = c.map().unwrap();
         let fill = |v: u32| {
-            for reg in [rapl::PACKAGE_ENERGY_STATUS, rapl::PACKAGE_TEMPERATURE, rapl::PL2_LIMIT, rapl::GT0_PERF_LIMIT_REASONS] {
+            for reg in [rapl::PACKAGE_ENERGY_STATUS, pcode::PACKAGE_TEMPERATURE, rapl::PL2_LIMIT, rapl::GT0_PERF_LIMIT_REASONS] {
                 bar.write32(reg, v);
             }
         };

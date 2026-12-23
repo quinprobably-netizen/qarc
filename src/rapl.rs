@@ -12,7 +12,6 @@ use crate::mmio::Mmio;
 pub const PACKAGE_POWER_SKU: usize = 0x145930;
 pub const PACKAGE_POWER_SKU_UNIT: usize = 0x145938;
 pub const PACKAGE_ENERGY_STATUS: usize = 0x14593c;
-pub const PACKAGE_TEMPERATURE: usize = 0x145978;
 pub const PACKAGE_RAPL_LIMIT: usize = 0x1459a0;
 pub const PL2_LIMIT: usize = PACKAGE_RAPL_LIMIT + 4;
 pub const GT0_PERF_LIMIT_REASONS: usize = 0x1381a8;

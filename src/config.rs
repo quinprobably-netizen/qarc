@@ -27,13 +27,7 @@ pub fn default_path() -> &'static str {
 }
 
 fn resolve_path(preferred_exists: bool, legacy_exists: bool) -> &'static str {
-    if preferred_exists {
-        PREFERRED_PATH
-    } else if legacy_exists {
-        LEGACY_PATH
-    } else {
-        PREFERRED_PATH
-    }
+    if legacy_exists && !preferred_exists { LEGACY_PATH } else { PREFERRED_PATH }
 }
 
 #[derive(Debug, Clone, PartialEq)]

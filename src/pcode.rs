@@ -37,7 +37,6 @@ pub const DG2_POINT_PAIR: u8 = 0x2;
 pub const MAX_POINTS: usize = 10;
 
 /// GPU package temperature (°C in bits 7:0) and fan tach pulse counter.
-/// The same temperature register `rapl` reads at `PACKAGE_TEMPERATURE`.
 pub const PACKAGE_TEMPERATURE: usize = 0x145978;
 pub const FAN_TACH: usize = 0x138140;
 
