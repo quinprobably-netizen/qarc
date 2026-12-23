@@ -30,7 +30,8 @@ usage: qarc fan [--device ADDR] [--unsafe] <command>
   set PCT              fixed fan speed, 0..100 (ramps to 100% at 85-95 °C)
   curve T:P,...        fan curve on GPU temperature, e.g. 50:30,70:55,88:100
                        (up to 9 points; must reach 100% by 95 °C)
-  auto                 hand the fan back to the card's stock curve
+  auto                 hand the fan back to the card's stock curve (on every
+                       card, unless --device picks one)
   daemon [--config F]  apply the fan config now and every 30 s (the setting
                        is lost on suspend); stock curve on exit
   check                read-only diagnostics
@@ -155,12 +156,12 @@ fn pl2(watts: u32) -> Result<(), String> {
     Ok(())
 }
 
-fn map(card: &Card) -> Mmio {
-    card.map().unwrap_or_else(|e| {
+fn map(card: &Card) -> Result<Mmio, String> {
+    card.map().map_err(|e| {
         if e.kind() == std::io::ErrorKind::PermissionDenied {
-            die("permission denied: run as root")
+            return "permission denied: run as root".into();
         }
-        die(format!("cannot map {}/resource0: {e}", card.dir.display()))
+        format!("cannot map {}/resource0: {e}", card.dir.display())
     })
 }
 
@@ -176,6 +177,24 @@ fn apply(card: &Card, mmio: &Mmio, table: &[(u8, u8)]) -> Result<(), String> {
     let _ = std::fs::create_dir_all(Path::new(STATE_FILE).parent().unwrap());
     let _ = std::fs::write(STATE_FILE, format!("{} {}\n", unix_time(), describe(table)));
     Ok(())
+}
+
+/// `apply` for the one-shot commands.
+fn send(card: &Card, table: &[(u8, u8)]) -> Result<(), String> {
+    warn_if_omarchy_fand();
+    apply(card, &map(card)?, table)
+}
+
+/// The cards `fan auto` hands back: without --device, all of them. systemd
+/// runs it after a daemon crash, when only the config knew which card it was.
+fn auto_cards(device: Option<&str>, found: Vec<Card>) -> Result<Vec<Card>, String> {
+    if device.is_none() && found.len() > 1 { Ok(found) } else { card::select(device).map(|c| vec![c]) }
+}
+
+/// Run `f` on every card, even after one fails.
+fn on_each(cards: &[Card], f: impl Fn(&Card) -> Result<(), String>) -> Result<(), String> {
+    let errors: Vec<String> = cards.iter().filter_map(|c| f(c).err().map(|e| format!("{}: {e}", c.address()))).collect();
+    if errors.is_empty() { Ok(()) } else { Err(errors.join("; ")) }
 }
 
 /// omarchy-fand is listening (a leftover socket file alone does not count).
@@ -239,23 +258,17 @@ fn fan(mut args: Vec<String>) {
             let pct: u8 = args.first().and_then(|a| a.trim_end_matches('%').parse().ok()).filter(|p| *p <= 100)
                 .unwrap_or_else(|| die("usage: qarc fan set PCT (0..100)"));
             let table = if allow_unsafe { curve::fixed_unsafe(pct) } else { curve::fixed(pct) };
-            let c = card();
-            warn_if_omarchy_fand();
-            apply(&c, &map(&c), &table).unwrap_or_else(|e| die(e));
+            send(&card(), &table).unwrap_or_else(|e| die(e));
             println!("fan set to {pct}%: {}", describe(&table));
         }
         "curve" => {
             let spec = args.first().unwrap_or_else(|| die("usage: qarc fan curve T:P,T:P,..."));
             let table = curve::parse(spec).and_then(|p| curve::table(&p, allow_unsafe)).unwrap_or_else(|e| die(e));
-            let c = card();
-            warn_if_omarchy_fand();
-            apply(&c, &map(&c), &table).unwrap_or_else(|e| die(e));
+            send(&card(), &table).unwrap_or_else(|e| die(e));
             println!("fan curve: {}", describe(&table));
         }
         "auto" => {
-            let c = card();
-            warn_if_omarchy_fand();
-            apply(&c, &map(&c), &[]).unwrap_or_else(|e| die(e));
+            auto_cards(device.as_deref(), card::find()).and_then(|cards| on_each(&cards, |c| send(c, &[]))).unwrap_or_else(|e| die(e));
             println!("stock firmware curve restored");
         }
         "daemon" => daemon(device.as_deref(), &config_path.unwrap_or_else(|| config::default_path().into())),
@@ -283,7 +296,8 @@ fn status(c: &Card) {
 
 /// Read-only: registers the kernel reads anyway, plus PCODE's init status.
 fn check(c: &Card) {
-    let (init, temp, rpm) = measure(c, &map(c), Duration::from_secs(2)).unwrap_or_else(|e| die(e));
+    let m = map(c).unwrap_or_else(|e| die(e));
+    let (init, temp, rpm) = measure(c, &m, Duration::from_secs(2)).unwrap_or_else(|e| die(e));
     println!("{}  {}  driver {}", c.address(), c.ids(), c.driver());
     println!("  package temperature (MMIO)  {temp}°C");
     match init {
@@ -323,7 +337,7 @@ fn daemon(device: Option<&str>, path: &Path) {
     }
     let mut cfg = load(path).unwrap_or_else(|e| die(e));
     let card = card::select(device.or(cfg.device.as_deref())).unwrap_or_else(|e| die(e));
-    let mmio = map(&card);
+    let mmio = map(&card).unwrap_or_else(|e| die(e));
     let _ = std::fs::create_dir_all(Path::new(STATE_FILE).parent().unwrap());
     eprintln!("qarc fan {}: {} {} config {}", env!("CARGO_PKG_VERSION"), card.address(), card.ids(), path.display());
     let mut last = String::new();
@@ -367,6 +381,19 @@ mod tests {
         fs::write(dir.join("power/runtime_status"), "active\n").unwrap();
         fs::File::create(dir.join("resource0")).unwrap().set_len(0x146000).unwrap();
         Card { dir }
+    }
+
+    #[test]
+    fn auto_without_a_device_restores_every_card_even_if_one_fails() {
+        let found = ["0000:03:00.0", "0000:0a:00.0"].map(|a| Card { dir: Path::new("/nonexistent").join(a) });
+        let cards = auto_cards(None, found.into()).unwrap();
+        let sent = std::cell::RefCell::new(Vec::new());
+        let r = on_each(&cards, |c| {
+            sent.borrow_mut().push(c.address());
+            if c.address().contains(":03:") { Err("PCODE mailbox busy".into()) } else { Ok(()) }
+        });
+        assert_eq!(*sent.borrow(), ["0000:03:00.0", "0000:0a:00.0"]);
+        assert_eq!(r, Err("0000:03:00.0: PCODE mailbox busy".into()));
     }
 
     #[test]

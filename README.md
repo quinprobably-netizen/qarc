@@ -110,7 +110,7 @@ $ sudo qarc fan auto                       # back to the card's stock curve
 | `qarc fan list` | Arc A-series cards found (no root) |
 | `qarc fan set PCT` | fixed speed |
 | `qarc fan curve T:P,...` | up to 9 points (°C:percent), interpolated by the firmware on GPU package temperature |
-| `qarc fan auto` | stock firmware curve |
+| `qarc fan auto` | stock firmware curve, on every card unless `--device` picks one |
 | `qarc fan daemon [--config FILE]` | what the service runs |
 | `qarc fan check` | read-only diagnostics: MMIO, PCODE mailbox, tach |
 
