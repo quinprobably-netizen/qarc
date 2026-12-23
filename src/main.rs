@@ -96,15 +96,17 @@ fn main() -> ExitCode {
     }
 }
 
-fn open(writable: bool) -> Result<(Card, Mmio), String> {
-    let card = Card::find()?;
+fn open(card: &Card, writable: bool) -> Result<Mmio, String> {
     if !card.is_awake() {
         return Err(format!("{} is runtime-suspended; wake it first", card.dir.display()));
     }
     let res = card.resource0();
     let mmio = if writable { Mmio::open_write(&res) } else { Mmio::open_read(&res) };
     let mmio = mmio.map_err(|e| format!("{}: {e} (qarc needs root)", res.display()))?;
-    Ok((card, mmio))
+    if mmio.read32(rapl::PL2_LIMIT) == u32::MAX {
+        return Err(format!("{}: the registers read all ones: the card is asleep or gone", card.dir.display()));
+    }
+    Ok(mmio)
 }
 
 fn limit_line(name: &str, dword: u32, u: Units) -> String {
@@ -113,7 +115,8 @@ fn limit_line(name: &str, dword: u32, u: Units) -> String {
 }
 
 fn power(secs: u64) -> Result<(), String> {
-    let (card, m) = open(false)?;
+    let card = Card::find()?;
+    let m = open(&card, false)?;
     let u = Units::decode(m.read32(rapl::PACKAGE_POWER_SKU_UNIT));
     let (pl1, pl2) = (m.read32(rapl::PACKAGE_RAPL_LIMIT), m.read32(rapl::PL2_LIMIT));
     let (sku_lo, sku_hi) = (m.read32(rapl::PACKAGE_POWER_SKU), m.read32(rapl::PACKAGE_POWER_SKU + 4));
@@ -130,26 +133,31 @@ fn power(secs: u64) -> Result<(), String> {
         return Ok(());
     }
     println!("     t      W   MHz  °C  limited-by");
-    let (mut prev, mut last) = (m.read32(rapl::PACKAGE_ENERGY_STATUS), Instant::now());
+    let mut prev = Some((m.read32(rapl::PACKAGE_ENERGY_STATUS), Instant::now()));
     for tick in 1..=secs * 2 {
         std::thread::sleep(Duration::from_millis(500));
-        let energy = m.read32(rapl::PACKAGE_ENERGY_STATUS);
-        let now = Instant::now();
-        let watts = u.joules(energy.wrapping_sub(prev)) / now.duration_since(last).as_secs_f64();
-        (prev, last) = (energy, now);
-        println!(
-            "{:>6.1} {watts:>6.1} {:>5} {:>3}  {}",
-            tick as f64 / 2.0,
-            card.act_mhz().unwrap_or(0),
-            m.read32(rapl::PACKAGE_TEMPERATURE) & 0xff,
-            rapl::reason_names(m.read32(rapl::GT0_PERF_LIMIT_REASONS))
-        );
+        println!("{:>6.1} {}", tick as f64 / 2.0, log_row(&m, u, &mut prev, card.act_mhz().unwrap_or(0)));
     }
     Ok(())
 }
 
+/// One line of the power log. `prev` is the last energy reading, dropped when
+/// the card falls asleep: its registers then read all ones.
+fn log_row(m: &Mmio, u: Units, prev: &mut Option<(u32, Instant)>, mhz: u32) -> String {
+    let (energy, now) = (m.read32(rapl::PACKAGE_ENERGY_STATUS), Instant::now());
+    let (reasons, temp) = (m.read32(rapl::GT0_PERF_LIMIT_REASONS), m.read32(rapl::PACKAGE_TEMPERATURE));
+    if energy == u32::MAX || temp == u32::MAX {
+        *prev = None;
+        return "asleep: the registers read all ones".into();
+    }
+    let watts = prev.replace((energy, now)).map_or("-".into(), |(before, at)| {
+        format!("{:.1}", u.joules(energy.wrapping_sub(before)) / now.duration_since(at).as_secs_f64())
+    });
+    format!("{watts:>6} {mhz:>5} {:>3}  {}", temp & 0xff, rapl::reason_names(reasons))
+}
+
 fn pl2(watts: u32) -> Result<(), String> {
-    let (_, m) = open(true)?;
+    let m = open(&Card::find()?, true)?;
     let u = Units::decode(m.read32(rapl::PACKAGE_POWER_SKU_UNIT));
     let change = rapl::set_pl2(&m, watts)?;
     println!("PL2 {:.1} W -> {:.1} W  (raw {:#010x} -> {:#010x})", u.watts(change.before), u.watts(change.after), change.before, change.after);
@@ -381,6 +389,34 @@ mod tests {
         fs::write(dir.join("power/runtime_status"), "active\n").unwrap();
         fs::File::create(dir.join("resource0")).unwrap().set_len(0x146000).unwrap();
         Card { dir }
+    }
+
+    #[test]
+    fn a_card_that_drops_out_is_not_read_as_limits_or_watts() {
+        let c = fake_card("asleep");
+        let bar = c.map().unwrap();
+        let fill = |v: u32| {
+            for reg in [rapl::PACKAGE_ENERGY_STATUS, rapl::PACKAGE_TEMPERATURE, rapl::PL2_LIMIT, rapl::GT0_PERF_LIMIT_REASONS] {
+                bar.write32(reg, v);
+            }
+        };
+        let u = Units { power: 3, energy: 14, time: 10 };
+        let start = Instant::now() - Duration::from_secs(1);
+        let (mut prev, mut rows) = (Some((0, start)), Vec::new());
+        for v in [16384 * 100, u32::MAX, 5, 5] {
+            fill(v);
+            rows.push(log_row(&bar, u, &mut prev, 2100));
+        }
+        fill(5);
+        assert!(open(&c, false).is_ok());
+        fill(u32::MAX);
+        let opened = open(&c, false).map(|_| "opened");
+        fs::remove_dir_all(&c.dir).unwrap();
+        assert!(rows[0].trim_start().starts_with("100.0  2100"), "{rows:#?}");
+        assert!(rows[1].contains("all ones"), "{rows:#?}");
+        assert!(rows[2].trim_start().starts_with("-  2100"), "no baseline after waking: {rows:#?}");
+        assert!(rows[3].trim_start().starts_with("0.0  2100"), "{rows:#?}");
+        assert!(opened.as_ref().is_err_and(|e| e.contains("all ones")), "{opened:?}");
     }
 
     #[test]
