@@ -156,11 +156,14 @@ pub fn find() -> Vec<Card> {
 
 /// The card at a PCI address ("0000:03:00.0" or "03:00.0"), or the only one.
 pub fn select(address: Option<&str>) -> Result<Card, String> {
-    let cards = find();
+    select_from(find(), address)
+}
+
+fn select_from(cards: Vec<Card>, address: Option<&str>) -> Result<Card, String> {
     match address {
         Some(a) => cards
             .into_iter()
-            .find(|c| c.address() == a || c.address().ends_with(&format!(":{a}")) || c.address() == format!("0000:{a}"))
+            .find(|c| c.address() == a || c.address().split_once(':').is_some_and(|(_, bus_dev_fn)| bus_dev_fn == a))
             .ok_or_else(|| format!("no Arc A-series card at {a}")),
         None => match cards.len() {
             0 => Err("no Arc A-series (DG2) card found on the xe or i915 driver".into()),
@@ -185,6 +188,20 @@ mod tests {
         // Battlemage B580, a Tiger Lake iGPU, the A580's own audio function.
         for id in [0xe20b, 0xe211, 0x7d55, 0x9a49, 0x4f90] {
             assert!(!is_dg2(id), "{id:#06x}");
+        }
+    }
+
+    #[test]
+    fn a_card_is_selected_by_a_whole_pci_address() {
+        let pick = |a| {
+            let cards = ["0000:03:00.0", "0000:0a:00.0"].map(|n| Card { dir: Path::new("/nonexistent").join(n) });
+            select_from(cards.into(), a).map(|c| c.address())
+        };
+        assert_eq!(pick(Some("0000:0a:00.0")).as_deref(), Ok("0000:0a:00.0"));
+        assert_eq!(pick(Some("0a:00.0")).as_deref(), Ok("0000:0a:00.0"));
+        assert!(pick(None).unwrap_err().contains("several cards"));
+        for part in ["00.0", "0", "", ":0a:00.0", "0b:00.0"] {
+            assert!(pick(Some(part)).is_err(), "{part:?} picked {:?}", pick(Some(part)));
         }
     }
 
