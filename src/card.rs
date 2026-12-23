@@ -35,19 +35,22 @@ impl Card {
         (hex(&path.join("vendor"))? == 0x8086 && is_dg2(device)).then(|| Card { dir: path.to_path_buf() })
     }
 
-    /// `$QARC_PCI` (a device directory) if set, else the first DG2 card
+    /// `$QARC_PCI` (a device directory) if set, else the only DG2 card
     /// bound to xe or i915.
     pub fn find() -> Result<Card, String> {
         if let Ok(p) = std::env::var("QARC_PCI") {
             return Card::at(Path::new(&p)).ok_or(format!("QARC_PCI={p} is not an Intel Arc A-series (DG2) card"));
         }
-        for driver in ["xe", "i915"] {
-            let Ok(dir) = fs::read_dir(format!("/sys/bus/pci/drivers/{driver}")) else { continue };
-            if let Some(card) = dir.flatten().find_map(|e| Card::at(&e.path())) {
-                return Ok(card);
-            }
+        Card::find_under(&[Path::new(XE_DRIVER), Path::new(I915_DRIVER)])
+    }
+
+    fn find_under(driver_dirs: &[&Path]) -> Result<Card, String> {
+        let entries = driver_dirs.iter().filter_map(|d| fs::read_dir(d).ok()).flatten().flatten();
+        let cards: Vec<Card> = entries.filter_map(|e| Card::at(&e.path())).collect();
+        if cards.is_empty() {
+            return Err("no Intel Arc A-series (DG2) card bound to xe or i915".into());
         }
-        Err("no Intel Arc A-series (DG2) card bound to xe or i915".into())
+        only(cards, "QARC_PCI=/sys/bus/pci/devices/ADDR")
     }
 
     pub fn device(&self) -> u16 {
@@ -165,14 +168,19 @@ fn select_from(cards: Vec<Card>, address: Option<&str>) -> Result<Card, String> 
             .into_iter()
             .find(|c| c.address() == a || c.address().split_once(':').is_some_and(|(_, bus_dev_fn)| bus_dev_fn == a))
             .ok_or_else(|| format!("no Arc A-series card at {a}")),
-        None => match cards.len() {
-            0 => Err("no Arc A-series (DG2) card found on the xe or i915 driver".into()),
-            1 => Ok(cards.into_iter().next().unwrap()),
-            _ => Err(format!(
-                "several cards found ({}); pick one with --device",
-                cards.iter().map(Card::address).collect::<Vec<_>>().join(", ")
-            )),
-        },
+        None => only(cards, "--device"),
+    }
+}
+
+/// The only card there is: a write must never go to one picked by chance.
+fn only(cards: Vec<Card>, option: &str) -> Result<Card, String> {
+    match cards.len() {
+        0 => Err("no Arc A-series (DG2) card found on the xe or i915 driver".into()),
+        1 => Ok(cards.into_iter().next().unwrap()),
+        _ => Err(format!(
+            "several cards found ({}); pick one with {option}",
+            cards.iter().map(Card::address).collect::<Vec<_>>().join(", ")
+        )),
     }
 }
 
@@ -203,6 +211,25 @@ mod tests {
         for part in ["00.0", "0", "", ":0a:00.0", "0b:00.0"] {
             assert!(pick(Some(part)).is_err(), "{part:?} picked {:?}", pick(Some(part)));
         }
+    }
+
+    #[test]
+    fn the_power_commands_refuse_to_guess_between_two_cards() {
+        let root = std::env::temp_dir().join(format!("qarc-two-{}", std::process::id()));
+        let (xe, i915) = (root.join("xe"), root.join("i915"));
+        let add = |dir: PathBuf| {
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("vendor"), "0x8086\n").unwrap();
+            fs::write(dir.join("device"), "0x56a2\n").unwrap();
+        };
+        let find = || Card::find_under(&[&xe, &i915]).map(|c| c.dir);
+        assert!(find().unwrap_err().contains("bound to xe or i915"));
+        add(i915.join("0000:0a:00.0"));
+        assert_eq!(find(), Ok(i915.join("0000:0a:00.0")));
+        add(xe.join("0000:03:00.0"));
+        let two = find();
+        fs::remove_dir_all(&root).unwrap();
+        assert!(two.as_ref().is_err_and(|e| e.contains("0000:03:00.0, 0000:0a:00.0") && e.contains("QARC_PCI")), "{two:?}");
     }
 
     #[test]
