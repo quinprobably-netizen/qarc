@@ -400,9 +400,10 @@ mod tests {
             }
         };
         let u = Units { power: 3, energy: 14, time: 10 };
-        let start = Instant::now() - Duration::from_secs(1);
+        // Long enough ago that a busy machine's delay does not show in the watts.
+        let start = Instant::now() - Duration::from_secs(1000);
         let (mut prev, mut rows) = (Some((0, start)), Vec::new());
-        for v in [16384 * 100, u32::MAX, 5, 5] {
+        for v in [16384 * 100_000, u32::MAX, 5, 5] {
             fill(v);
             rows.push(log_row(&bar, u, &mut prev, 2100));
         }
