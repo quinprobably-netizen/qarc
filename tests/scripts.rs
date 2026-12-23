@@ -41,7 +41,11 @@ impl Sandbox {
     fn run(&self, script: &str, path: &str) -> Output {
         let text = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(script)).unwrap();
         let root = self.0.display();
-        self.put(script, &text.replace("/usr/local/bin/qarc", &format!("{root}/bin/qarc")).replace("/sys/", &format!("{root}/sys/")));
+        let text = text
+            .replace("/usr/local/bin/qarc", &format!("{root}/bin/qarc"))
+            .replace("/usr/lib/modules/", &format!("{root}/modules/"))
+            .replace("/sys/", &format!("{root}/sys/"));
+        self.put(script, &text);
         Command::new("/bin/bash")
             .arg(self.0.join(script))
             .env_clear()
@@ -84,6 +88,25 @@ fn a_failed_card_check_leaves_the_system_as_it_was() {
     let (out, log) = install("nocard", r#"[[ "$*" != *"fan check"* ]]"#);
     assert!(!out.status.success());
     assert_eq!(log.len(), 1, "changed the system before the check: {log:#?}");
+}
+
+#[test]
+fn the_rollback_finishes_once_the_patched_kernel_is_gone() {
+    let s = Sandbox::new("rollback");
+    for cmd in ["rm", "limine-mkinitcpio"] {
+        s.stub(&format!("bin/{cmd}"), &format!(r#"echo {cmd} >> "$ROOT/log""#));
+    }
+    s.stub("bin/depmod", r#"echo depmod >> "$ROOT/log"; [ -d "$ROOT/modules/$1" ]"#);
+    let out = s.run("xe/rollback.sh", "");
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(s.read("log"), "rm\nlimine-mkinitcpio\n");
+
+    let text = s.read("xe/rollback.sh");
+    let kernel = text.lines().find_map(|l| l.strip_prefix("K=")).unwrap();
+    s.put(&format!("modules/{kernel}/modules.order"), "");
+    let out = s.run("xe/rollback.sh", "");
+    assert!(out.status.success(), "{out:?}");
+    assert!(s.read("log").ends_with("rm\ndepmod\nlimine-mkinitcpio\n"));
 }
 
 /// A sandbox with a fake qarc, whose PL2 lives in a file and takes the same
