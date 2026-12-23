@@ -127,12 +127,21 @@ impl Mmio {
     }
 
     /// Install a DG2 user fan table; an empty table restores the stock curve.
+    ///
+    /// The count arms the table before its points arrive, so a failure after
+    /// it would leave the fan on a partial table: go back to the stock curve.
     pub fn commit(&self, points: &[(u8, u8)]) -> Result<(), String> {
         validate(points)?;
         self.request(FAN_SPEED_CONTROL, DG2_NUM_POINTS, 0, points.len() as u32)
             .map_err(|e| format!("point count: {e}"))?;
         for (i, d) in pairs(points).into_iter().enumerate() {
-            self.request(FAN_SPEED_CONTROL, DG2_POINT_PAIR, 0, d).map_err(|e| format!("points {}-{}: {e}", 2 * i, 2 * i + 1))?;
+            if let Err(e) = self.request(FAN_SPEED_CONTROL, DG2_POINT_PAIR, 0, d) {
+                let fallback = match self.request(FAN_SPEED_CONTROL, DG2_NUM_POINTS, 0, 0) {
+                    Ok(_) => "stock curve restored".into(),
+                    Err(e) => format!("could not restore the stock curve: {e}"),
+                };
+                return Err(format!("points {}-{}: {e}; {fallback}", 2 * i, 2 * i + 1));
+            }
         }
         Ok(())
     }

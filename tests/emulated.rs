@@ -21,6 +21,8 @@ struct FakeCard {
     card: Card,
     log: Arc<Mutex<Vec<(u8, u8, u32)>>>,
     busy_once: Arc<AtomicBool>,
+    /// Fan requests to accept before refusing one with "illegal data".
+    refuse_after: Arc<AtomicUsize>,
     stop: Arc<AtomicBool>,
     thread: Option<thread::JoinHandle<()>>,
 }
@@ -38,8 +40,9 @@ impl FakeCard {
         let ptr = unsafe { libc::mmap(std::ptr::null_mut(), BAR, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, file.as_raw_fd(), 0) } as usize;
         assert_ne!(ptr, libc::MAP_FAILED as usize);
         let (log, stop, busy_once) = (Arc::new(Mutex::new(Vec::new())), Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+        let refuse_after = Arc::new(AtomicUsize::new(usize::MAX));
         let thread = {
-            let (log, stop, busy_once) = (log.clone(), stop.clone(), busy_once.clone());
+            let (log, stop, busy_once, refuse_after) = (log.clone(), stop.clone(), busy_once.clone(), refuse_after.clone());
             thread::spawn(move || {
                 let reg = |off: usize| (ptr + off) as *mut u32;
                 while !stop.load(Ordering::Relaxed) {
@@ -49,18 +52,22 @@ impl FakeCard {
                             thread::sleep(Duration::from_millis(30)); // the kernel holds the mailbox
                         }
                         let data0 = unsafe { std::ptr::read_volatile(reg(MAILBOX + 4)) };
+                        let mut status = 0;
                         if mb & 0xff == 0x7d {
                             log.lock().unwrap().push((((mb >> 8) & 0xff) as u8, ((mb >> 16) & 0xff) as u8, data0));
+                            if refuse_after.fetch_sub(1, Ordering::Relaxed) == 0 {
+                                status = 0x3;
+                            }
                         }
                         unsafe { std::ptr::write_volatile(reg(MAILBOX + 4), u32::from(mb & 0xff == 0x7e)) };
-                        unsafe { std::ptr::write_volatile(reg(MAILBOX), 0) };
+                        unsafe { std::ptr::write_volatile(reg(MAILBOX), status) };
                     }
                     thread::sleep(Duration::from_micros(20));
                 }
                 unsafe { libc::munmap(ptr as *mut libc::c_void, BAR) };
             })
         };
-        FakeCard { card: Card { dir }, root, log, busy_once, stop, thread: Some(thread) }
+        FakeCard { card: Card { dir }, root, log, busy_once, refuse_after, stop, thread: Some(thread) }
     }
 
     fn log(&self) -> Vec<(u8, u8, u32)> {
@@ -107,6 +114,16 @@ fn auto_sends_zero_points() {
     let fake = FakeCard::new("0x56a2");
     fake.card.map().unwrap().commit(&[]).unwrap();
     assert_eq!(fake.log(), vec![(1, 0, 0)]);
+}
+
+#[test]
+fn a_half_sent_curve_is_replaced_by_the_stock_curve() {
+    let fake = FakeCard::new("0x56a2");
+    let m = fake.card.map().unwrap();
+    fake.refuse_after.store(2, Ordering::Relaxed); // the count and the first pair pass
+    let err = m.commit(&curve::fixed(40)).unwrap_err();
+    assert!(err.contains("points 2-3") && err.contains("illegal data"), "{err}");
+    assert_eq!(fake.log().last(), Some(&(1, 0, 0)), "the card was left on a partial table");
 }
 
 #[test]
