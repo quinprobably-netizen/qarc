@@ -17,15 +17,23 @@ LOAD=${LOAD:-omarchy-oc stress gpu --seconds 34 --mode compute}
 HERE=$(cd "$(dirname "$0")/.." && pwd)
 Q=$HERE/target/release/qarc
 [ -x "$Q" ] || { echo "build first: cargo build --release"; exit 1; }
-HW=$(dirname "$(echo /sys/bus/pci/drivers/xe/*/hwmon/hwmon*/power2_max)")
-[ -f "$HW/power2_max" ] || { echo "no xe hwmon power2_max found"; exit 1; }
-PL1_START=$(cat "$HW/power2_max")
-PL2_START=$("$Q" power | awk '$1=="PL2" {printf "%d", $2}')
+NOW=$("$Q" power)
+PL2_START=$(awk '$1=="PL2" {printf "%d", $2}' <<< "$NOW")
 [ -n "$PL2_START" ] || { echo "could not read PL2 with qarc power"; exit 1; }
+# `qarc pl2` writes 100..=190 W only, so any other start could not be restored.
+[ "$PL2_START" -ge 100 ] && [ "$PL2_START" -le 190 ] || { echo "PL2 is $PL2_START W, which qarc pl2 could not put back; not starting"; exit 1; }
+# PL1 of the card qarc talks to, not of another xe card.
+CARD=$(awk '$1=="card" {print $2}' <<< "$NOW")
+HW=$(dirname "$(echo "$CARD"/hwmon/hwmon*/power2_max)")
+[ -f "$HW/power2_max" ] || { echo "no xe hwmon power2_max found for $CARD"; exit 1; }
+PL1_START=$(cat "$HW/power2_max")
 SAMPLES=$(mktemp)
 restore() {
-  "$Q" pl2 "$PL2_START"; echo "$PL1_START" > "$HW/power2_max"; rm -f "$SAMPLES"
-  echo "== restored: PL2 $PL2_START W, PL1 $((PL1_START / 1000000)) W"
+  local ok=restored
+  "$Q" pl2 "$PL2_START" || ok='NOT RESTORED (a reboot does it)'
+  echo "$PL1_START" > "$HW/power2_max" || ok='NOT RESTORED (a reboot does it)'
+  rm -f "$SAMPLES"
+  echo "== $ok: PL2 $PL2_START W, PL1 $((PL1_START / 1000000)) W"
 }
 trap restore EXIT
 trap 'exit 130' INT TERM

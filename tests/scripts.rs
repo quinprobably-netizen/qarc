@@ -85,3 +85,81 @@ fn a_failed_card_check_leaves_the_system_as_it_was() {
     assert!(!out.status.success());
     assert_eq!(log.len(), 1, "changed the system before the check: {log:#?}");
 }
+
+/// A sandbox with a fake qarc, whose PL2 lives in a file and takes the same
+/// 100..=190 W, and a fake xe hwmon directory.
+fn ladder(name: &str, stock_w: u32) -> Sandbox {
+    let s = Sandbox::new(name);
+    s.stub("bin/id", "echo 0");
+    s.stub("bin/sudo", "");
+    s.stub("bin/sleep", "");
+    s.stub(
+        "target/release/qarc",
+        r#"case "$1 $2" in
+  "power ") echo "card     $ROOT/sys/bus/pci/drivers/xe/0000:03:00.0  8086:56a2"
+            echo "PL1      150.0 W"; echo "PL2      $(cat "$ROOT/pl2").0 W" ;;
+  "power "*) echo "t W MHz C limited-by"; for i in {1..8}; do echo "$i 150.0 2100 60 pl2"; done ;;
+  pl2*) echo "$2" >> "$ROOT/log"
+        [ "$2" -ge 100 ] && [ "$2" -le 190 ] && [ ! -e "$ROOT/stuck" ] || exit 1
+        echo "$2" > "$ROOT/pl2" ;;
+esac"#,
+    );
+    s.put("pl2", &stock_w.to_string());
+    for (file, v) in [("power2_max", stock_w * 1_000_000), ("temp2_input", 60_000), ("temp3_input", 70_000), ("fan1_input", 1500)] {
+        s.put(&format!("{HWMON}/{file}"), &v.to_string());
+    }
+    s
+}
+
+const HWMON: &str = "sys/bus/pci/drivers/xe/0000:03:00.0/hwmon/hwmon3";
+
+fn climb(s: &Sandbox) -> (String, Vec<String>) {
+    let out = s.run("scripts/pl2-ladder.sh", ":/usr/bin:/bin");
+    let text = String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
+    (text, s.read("log").lines().map(String::from).collect())
+}
+
+#[test]
+fn the_ladder_climbs_and_puts_both_limits_back() {
+    let s = ladder("climb", 150);
+    let (text, writes) = climb(&s);
+    assert_eq!(writes, ["165", "175", "190", "150"], "{text}");
+    assert_eq!(s.read(&format!("{HWMON}/power2_max")).trim(), "150000000");
+    assert!(text.contains("== restored: PL2 150 W, PL1 150 W"), "{text}");
+}
+
+#[test]
+fn the_ladder_refuses_a_card_whose_stock_pl2_it_could_not_write_back() {
+    let s = ladder("lowstock", 75);
+    let (text, writes) = climb(&s);
+    assert!(writes.is_empty(), "wrote {writes:?} and left PL2 at {} W\n{text}", s.read("pl2").trim());
+}
+
+#[test]
+fn the_ladder_stops_when_a_temperature_is_hot_or_cannot_be_read() {
+    for temp in ["90000", ""] {
+        let s = ladder("temps", 150);
+        s.put(&format!("{HWMON}/temp3_input"), temp);
+        let (text, writes) = climb(&s);
+        assert_eq!(writes, ["165", "150"], "temp3 {temp:?}\n{text}");
+    }
+}
+
+#[test]
+fn the_ladder_says_so_when_it_cannot_restore() {
+    let s = ladder("stuck", 150);
+    s.put("stuck", "");
+    let (text, _) = climb(&s);
+    assert!(!text.contains("== restored") && text.contains("NOT RESTORED"), "{text}");
+}
+
+#[test]
+fn the_ladder_moves_pl1_on_the_card_qarc_writes() {
+    let s = ladder("other", 150);
+    let other = "sys/bus/pci/drivers/xe/0000:0a:00.0/hwmon/hwmon5";
+    s.put(&format!("{other}/power2_max"), "120000000");
+    // qarc's card has no xe hwmon here; the other card's must stay alone.
+    fs::remove_file(s.0.join(HWMON).join("power2_max")).unwrap();
+    let (text, writes) = climb(&s);
+    assert!(writes.is_empty(), "drove PL2 on one card and PL1 on another: {writes:?}\n{text}");
+}
