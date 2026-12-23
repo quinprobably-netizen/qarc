@@ -48,9 +48,9 @@ $ sudo target/release/qarc pl2 150        # back to stock; a reboot does the sam
 PL1 still applies as the sustained limit, so raise it too:
 `echo 175000000 | sudo tee /sys/bus/pci/drivers/xe/*/hwmon/hwmon*/power2_max`.
 
-`scripts/pl2-ladder.sh` does both in steps (165, 175, 190 W) with 30 s of load at each, prints average watts and clock, stops at 85 °C GPU / 90 °C VRAM, and restores the starting limits on exit. With `KEEP_PL1=1` it moves only PL2.
+`scripts/pl2-ladder.sh` does both in steps (165, 175, 190 W) with 30 s of load at each, prints average watts and clock, stops at 85 °C GPU / 90 °C VRAM, and restores the starting limits on exit. It does not start if PL2 begins outside 100–190 W, which `qarc pl2` could not write back. With `KEEP_PL1=1` it moves only PL2.
 
-`QARC_PCI=/sys/bus/pci/devices/<addr>` picks a card when there is more than one. Fan commands use `--device` instead (below).
+`QARC_PCI=/sys/bus/pci/devices/<addr>` picks a card when there is more than one; without it `power` and `pl2` then refuse. Fan commands use `--device` instead (below).
 
 ## Supported cards
 
@@ -121,7 +121,7 @@ $ sudo qarc fan auto                       # back to the card's stock curve
 ### Power
 
 - `qarc power` maps the BAR read-only; it cannot write.
-- `qarc pl2` changes only the 15-bit value of the PL2 dword and reads it back. It refuses if the register is locked, if PL2 is not enabled, if the card is asleep, if the card is not DG2, or if the value is outside 100–190 W.
+- `qarc pl2` changes only the 15-bit value of the PL2 dword and reads it back. It refuses if the register is locked, if PL2 is not enabled, if the card is asleep, if the card is not DG2, if the value does not fit the units the card reports, or if the value is outside 100–190 W.
 - The setting does not survive a reboot.
 - A higher PL2 means more heat in the GPU, VRAM and VRM. Watch temperatures; the other limits (PL4, thermal) still apply and are not touched.
 
@@ -130,6 +130,7 @@ $ sudo qarc fan auto                       # back to the card's stock curve
 - **Curves must reach 100 % by 95 °C.** A fixed speed still ramps to 100 % between 85 and 95 °C. These rules hold inside the card's firmware, so they protect the card even if qarc stops running. The firmware itself enforces no minimum speed: a flat 30 % table stays at 30 % under full load. `--unsafe` / `unsafe = true` disables these rules.
 - **Low speeds hunt.** Below roughly 35–40 % the fans cycle between stopped and ~1400 rpm, as the stock curve does at idle.
 - **Busy mailbox:** the mailbox is shared with the kernel driver. qarc checks the READY bit before every transaction and retries while it is busy. A collision then fails cleanly instead of interleaving, but the race cannot be ruled out entirely.
+- **Half-sent curves:** if the card refuses part of a curve, qarc puts the stock curve back.
 - **Runtime power management:** the card is held awake (`power/control = on`) only while a command is sent.
 - **One controller at a time:** [omarchy-fans](https://github.com/quinprobably-netizen/omarchy-fans) drives the same table. `qarc-fan.service` conflicts with its daemon, `qarc fan daemon` refuses to start while that daemon runs, and `set`/`curve`/`auto` warn that it will overwrite them.
 - **Nothing reads back:** the firmware returns 0 for every fan-table read. `status` shows what qarc last sent, not what the card holds. After a reboot the note moves from `/run/arc-fan/applied` to `/run/qarc-fan/applied`; `status` still reads the old file if the new one is absent.
