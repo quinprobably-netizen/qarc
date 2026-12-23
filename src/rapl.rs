@@ -124,6 +124,9 @@ pub fn set_pl2(m: &Mmio, watts: u32) -> Result<Pl2Change, String> {
     if before & LIMIT_ENABLE == 0 {
         return Err(format!("PL2 is not enabled (raw {before:#010x}): not the layout this tool knows"));
     }
+    if watts << u.power > LIMIT_VALUE {
+        return Err(format!("{watts} W does not fit the register in the units the card reports (1/{} W)", 1u32 << u.power));
+    }
     let want = with_watts(before, watts, u);
     m.write32(PL2_LIMIT, want);
     std::thread::sleep(std::time::Duration::from_millis(50));
@@ -209,6 +212,18 @@ mod tests {
             let err = set_pl2(&b.write(), 175).unwrap_err();
             assert!(err.contains(why), "{err}");
             assert_eq!(b.read().read32(PL2_LIMIT), pl2, "register changed despite refusal");
+        }
+    }
+
+    #[test]
+    fn set_pl2_refuses_units_the_value_does_not_fit() {
+        // All ones (the card dropped out for one read), and 1/256 W units.
+        for units in [u32::MAX, 0x000a_0e08] {
+            let b = bar(STOCK);
+            b.write().write32(PACKAGE_POWER_SKU_UNIT, units);
+            let r = set_pl2(&b.write(), 175);
+            assert!(r.as_ref().is_err_and(|e| e.contains("unit")), "{r:x?}");
+            assert_eq!(b.read().read32(PL2_LIMIT), STOCK, "register changed despite refusal");
         }
     }
 
